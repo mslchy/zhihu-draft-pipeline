@@ -60,7 +60,12 @@
 - **发布**：API 不可发布。正确姿势 = 写完整草稿 → 人在 App 里手动发布
 - **预算**：想法端点按请求频次风控。生产观察：单日 8-9 次写入即 `403/10002`，冷却小时级；
   一条新想法 = 1 次写 + 1 次读 = 2 次请求，因此单日最多安全 2 条。
-  库内 `max_pins_per_day=2` 默认强制，状态文件跨进程计数
+  库内 `max_pins_per_day=2` 默认强制，状态文件跨进程计数（含更新/删除/失败尝试）；
+  预算耗尽时指定 ID 改稿也会在联网前停止。收到 403/429/code 10002 会写入暂停标记（默认 6h），
+  后续运行直接拒绝；人工确认后调 `clear_write_pause()`
+- **查重与覆盖**：标题精确匹配优先，其次按去标点正文签名；命中多篇或歧义直接停止并报错，
+  不再用整段 JSON 子串匹配。覆盖前强制读旧稿；`--snapshot` / `<report>.snapshot.json` 落快照；
+  更新时未指定话题/配图默认保留旧稿字段，清空需显式 `--clear-topics` / `--clear-images`
 - **删除**：软删除，删除后列表仍回空壳记录；不要用删除来试探风控
 
 ## 库内接口
@@ -70,10 +75,14 @@ from zhihu_pipeline import (push_pin_draft, get_pin_draft,
                             list_pin_drafts, delete_pin_draft)
 
 rep = push_pin_draft(headers, "标题", html, topics=["人工智能"],
-                     images=uploaded, allow_overwrite=True)
-# rep: {status:"DRAFT_SAVED", content_id, anchor_ok, images_returned,
-#       topics_returned, stripped_inline_figures, publish_called:false}
+                     images=uploaded, allow_overwrite=True,
+                     snapshot_path="old-pin.json")
+# topics/images 传 None = 更新时保留旧稿原值；传 [] = 显式清空
+# rep: {status:"DRAFT_SAVED", content_id, title_ok, anchors_ok, length_ok,
+#       images_ok, topics_ok, dedupe_match, snapshot_saved,
+#       stripped_inline_figures, publish_called:false}
+# 失败抛 DraftVerifyError，stats 带 content_id / draft_written
 
 detail = get_pin_draft(headers, rep["content_id"])
-delete_pin_draft(headers, rep["content_id"])
+delete_pin_draft(headers, rep["content_id"], state_file=state_file)
 ```

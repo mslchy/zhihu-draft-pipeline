@@ -32,12 +32,18 @@ import mimetypes
 import os
 import re
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Iterable
 
 import requests
+
+try:  # POSIX advisory file lock; falls back to no-op on platforms without fcntl
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore
 
 API_IMAGES = "https://api.zhihu.com/images"
 OSS_UPLOAD_HOST = "https://zhihu-pics-upload.zhimg.com"
@@ -104,6 +110,40 @@ def text_anchor(fragment: str, length: int = 60) -> str:
     return re.sub(r"\s+", "", plain_text(fragment)).strip()[:length]
 
 
+def text_anchors(fragment: str, length: int = 60) -> list[str]:
+    """Head / middle / tail anchors of the plain text (deduped, non-empty).
+
+    Checking only the head passes when the server truncates the tail; checking
+    all three catches truncation and major body loss.
+    """
+    compact = re.sub(r"\s+", "", plain_text(fragment)).strip()
+    if not compact:
+        return []
+    if len(compact) <= length * 2:
+        return [compact]
+    mid = max(0, (len(compact) - length) // 2)
+    tail = compact[-length:]
+    anchors: list[str] = []
+    for piece in (compact[:length], compact[mid:mid + length], tail):
+        if piece and piece not in anchors:
+            anchors.append(piece)
+    return anchors
+
+
+def body_signature(fragment: str) -> str:
+    """Punctuation/emoji/whitespace-insensitive signature for dedupe matches."""
+    compact = re.sub(r"[^\w]+", "", plain_text(fragment or ""), flags=re.UNICODE)
+    return compact.lower()
+
+
+def normalize_title(title: str) -> str:
+    return re.sub(r"\s+", "", title or "").strip()
+
+
+def normalize_topic(name: str) -> str:
+    return (name or "").strip().strip("#").strip()
+
+
 def v2_hashes(fragment: str) -> set[str]:
     """All v2 content hashes (32 hex chars) appearing in a fragment."""
     return set(V2_HASH_RE.findall(fragment or ""))
@@ -132,22 +172,155 @@ def _state_path(state_file: str | os.PathLike[str] | None) -> Path:
     return Path(os.path.expanduser(str(state_file or DEFAULT_STATE_FILE)))
 
 
+@contextmanager
+def _state_lock(state_file: str | os.PathLike[str] | None = None):
+    """Serialise state read-modify-write across processes (advisory flock)."""
+    path = _state_path(state_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def _load_state(state_file: str | os.PathLike[str] | None = None) -> dict[str, Any]:
-    try:
-        data = json.loads(_state_path(state_file).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
+    """Load state; a missing file is empty, a CORRUPT file stops writes."""
+    path = _state_path(state_file)
+    if not path.exists():
         return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(
+            f"限频状态文件损坏，停止写入以避免绕过预算: {path} ({exc})"
+        ) from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"限频状态文件格式异常（非对象），停止写入: {path}")
+    return data
 
 
 def _save_state(state: dict[str, Any], state_file: str | os.PathLike[str] | None = None) -> None:
     path = _state_path(state_file)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _today() -> str:
     return datetime.now(TZ_SHANGHAI).strftime("%Y-%m-%d")
+
+
+def _prune_writes(writes: dict[str, Any]) -> dict[str, Any]:
+    cutoff = (datetime.now(TZ_SHANGHAI) - timedelta(days=7)).strftime("%Y-%m-%d")
+    return {d: v for d, v in writes.items() if d >= cutoff}
+
+
+def _usage_today(state: dict[str, Any], kind: str) -> int:
+    """Daily budget counts write ATTEMPTS (incl. failed/blocked), not successes."""
+    attempts = state.get("attempts", {}).get(_today(), {}).get(kind, 0)
+    writes = state.get("writes", {}).get(_today(), {}).get(kind, 0)
+    return int(max(attempts or 0, writes or 0))
+
+
+def _check_pause(state: dict[str, Any]) -> None:
+    paused = state.get("paused")
+    if isinstance(paused, dict):
+        until = float(paused.get("until", 0) or 0)
+        if until > time.time():
+            when = datetime.fromtimestamp(until, TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+            raise RuntimeError(
+                f"端点处于风控暂停期（至 {when}）：{paused.get('reason', '')}；"
+                "请人工确认后再清空 paused 状态，禁止自动重试"
+            )
+
+
+def record_write_pause(
+    reason: str,
+    *,
+    hours: float = 6.0,
+    state_file: str | os.PathLike[str] | None = None,
+) -> None:
+    """Persist a pause so follow-up runs stop hitting a risk-controlled endpoint."""
+    with _state_lock(state_file):
+        state = _load_state(state_file)
+        state["paused"] = {
+            "until": time.time() + hours * 3600,
+            "reason": reason,
+            "set_at": datetime.now(TZ_SHANGHAI).isoformat(timespec="seconds"),
+        }
+        _save_state(state, state_file)
+
+
+def clear_write_pause(state_file: str | os.PathLike[str] | None = None) -> None:
+    with _state_lock(state_file):
+        state = _load_state(state_file)
+        state.pop("paused", None)
+        _save_state(state, state_file)
+
+
+def precheck_write(
+    kind: str,
+    max_per_day: int | None = None,
+    *,
+    state_file: str | os.PathLike[str] | None = None,
+) -> None:
+    """Fail fast on pause / exhausted budget BEFORE any network read or write."""
+    with _state_lock(state_file):
+        state = _load_state(state_file)
+        _check_pause(state)
+        if max_per_day is not None:
+            used = _usage_today(state, kind)
+            if used >= max_per_day:
+                raise RuntimeError(
+                    f"今日 {kind} 草稿写入已达上限 {used}/{max_per_day}，停止写入（防止端点风控）"
+                )
+
+
+def reserve_write_slot(
+    min_interval: float = 60.0,
+    *,
+    state_file: str | os.PathLike[str] | None = None,
+    kind: str = "any",
+    max_per_day: int | None = None,
+) -> float:
+    """Atomically wait for the interval, check the daily budget, and COUNT this attempt.
+
+    Counting before the network call means:
+      - failed/timeout writes still consume budget (they hit the endpoint);
+      - two concurrent processes cannot both take the last slot;
+      - a crash after reserving never under-counts.
+    """
+    slept = 0.0
+    while True:
+        with _state_lock(state_file):
+            state = _load_state(state_file)
+            _check_pause(state)
+            if max_per_day is not None:
+                used = _usage_today(state, kind)
+                if used >= max_per_day:
+                    raise RuntimeError(
+                        f"今日 {kind} 草稿写入已达上限 {used}/{max_per_day}，停止写入（防止端点风控）"
+                    )
+            last = float(state.get("last_write_at", 0) or 0)
+            wait = last + min_interval - time.time()
+            if wait <= 0:
+                attempts = state.get("attempts") if isinstance(state.get("attempts"), dict) else {}
+                day = attempts.get(_today()) if isinstance(attempts.get(_today()), dict) else {}
+                day[kind] = int(day.get(kind, 0)) + 1
+                attempts[_today()] = day
+                state["attempts"] = _prune_writes(attempts)
+                state["last_write_at"] = time.time()
+                _save_state(state, state_file)
+                return slept
+        print(f"[rate-limit] sleeping {wait:.1f}s (min interval {min_interval}s)")
+        time.sleep(wait)
+        slept += wait
 
 
 def wait_for_write_slot(
@@ -157,22 +330,22 @@ def wait_for_write_slot(
     kind: str = "any",
     max_per_day: int | None = None,
 ) -> float:
-    """Persistent (cross-process) rate guard for draft write POSTs.
+    """Check pause/budget and sleep for the interval WITHOUT consuming budget.
 
-    Returns the number of seconds slept. Raises RuntimeError if the optional
-    daily budget for `kind` is exhausted (pin endpoint: <= 2 pins/day).
+    Kept for callers/tests that only probe the guard; writers use
+    `reserve_write_slot` (atomic check + attempt count) instead.
     """
-    state = _load_state(state_file)
-    if max_per_day is not None:
-        used = int(
-            state.get("writes", {}).get(_today(), {}).get(kind, 0)
-        )
-        if used >= max_per_day:
-            raise RuntimeError(
-                f"今日 {kind} 草稿写入已达上限 {used}/{max_per_day}，停止写入（防止端点风控）"
-            )
-    last = float(state.get("last_write_at", 0) or 0)
-    wait = last + min_interval - time.time()
+    with _state_lock(state_file):
+        state = _load_state(state_file)
+        _check_pause(state)
+        if max_per_day is not None:
+            used = _usage_today(state, kind)
+            if used >= max_per_day:
+                raise RuntimeError(
+                    f"今日 {kind} 草稿写入已达上限 {used}/{max_per_day}，停止写入（防止端点风控）"
+                )
+        last = float(state.get("last_write_at", 0) or 0)
+        wait = last + min_interval - time.time()
     slept = 0.0
     if wait > 0:
         print(f"[rate-limit] sleeping {wait:.1f}s (min interval {min_interval}s)")
@@ -186,17 +359,24 @@ def mark_write(
     *,
     state_file: str | os.PathLike[str] | None = None,
 ) -> None:
-    state = _load_state(state_file)
-    now = time.time()
-    writes = state.get("writes") if isinstance(state.get("writes"), dict) else {}
-    day = writes.get(_today()) if isinstance(writes.get(_today()), dict) else {}
-    day[kind] = int(day.get(kind, 0)) + 1
-    # keep only the last 7 days
-    cutoff = (datetime.now(TZ_SHANGHAI) - timedelta(days=7)).strftime("%Y-%m-%d")
-    writes = {d: v for d, v in writes.items() if d >= cutoff}
-    writes[_today()] = day
-    state.update({"last_write_at": now, "writes": writes})
-    _save_state(state, state_file)
+    """Record a successful write; keeps `attempts >= writes` for budget math."""
+    with _state_lock(state_file):
+        state = _load_state(state_file)
+        now = time.time()
+        writes = state.get("writes") if isinstance(state.get("writes"), dict) else {}
+        attempts = state.get("attempts") if isinstance(state.get("attempts"), dict) else {}
+        day = writes.get(_today()) if isinstance(writes.get(_today()), dict) else {}
+        day[kind] = int(day.get(kind, 0)) + 1
+        writes[_today()] = day
+        att_day = attempts.get(_today()) if isinstance(attempts.get(_today()), dict) else {}
+        att_day[kind] = max(int(att_day.get(kind, 0)), day[kind])
+        attempts[_today()] = att_day
+        state.update({
+            "last_write_at": max(float(state.get("last_write_at", 0) or 0), now),
+            "writes": _prune_writes(writes),
+            "attempts": _prune_writes(attempts),
+        })
+        _save_state(state, state_file)
 
 
 # ---------------------------------------------------------------- auth
@@ -470,6 +650,88 @@ def figure_html(item: dict[str, Any]) -> str:
     return f'<figure class="image"><img{attrs}/></figure>'
 
 
+def _marker_is_standalone(html_content: str, marker: str) -> bool:
+    """True only when every occurrence of `marker` occupies its own line."""
+    lines = html_content.splitlines()
+    found = False
+    for line in lines:
+        if marker not in line:
+            continue
+        found = True
+        if line.strip() != marker:
+            return False
+    return found
+
+
+def validate_image_markers(
+    html_content: str,
+    image_names: Iterable[str],
+    *,
+    append_unmarked: bool = False,
+) -> list[str]:
+    """Local preflight (no network): enforce the <!--ZH_IMAGE:file--> contract.
+
+    Rules:
+      - every marker must occupy its own line (never inside a tag/attribute);
+      - marker names must match the supplied image basenames exactly, 1:1;
+      - no duplicate markers, no duplicate image basenames;
+      - markers present without images -> error (catches forgotten --image);
+      - images present without markers -> error unless append_unmarked=True.
+    Returns the marker filename list in document order.
+    """
+    names = [str(n) for n in image_names]
+    dup_files = sorted({n for n in names if names.count(n) > 1})
+    if dup_files:
+        raise RuntimeError(f"图片文件名重复，无法与标记一一对应: {dup_files}")
+
+    markers = ZH_IMAGE_MARKER_RE.findall(html_content)
+    if markers:
+        # markers that are not on a standalone line (e.g. embedded in an attribute)
+        for name in sorted(set(markers)):
+            marker = f"<!--ZH_IMAGE:{name}-->"
+            if not _marker_is_standalone(html_content, marker):
+                raise RuntimeError(
+                    f"图片标记必须独占一行（不得嵌入标签/属性）: {marker}"
+                )
+        # occurrences beyond the regex findall (e.g. malformed markers)
+        raw_count = html_content.count("<!--ZH_IMAGE:")
+        if raw_count != len(markers):
+            raise RuntimeError(
+                f"存在格式不完整的图片标记（<!--ZH_IMAGE: 出现 {raw_count} 次，"
+                f"规范匹配 {len(markers)} 次）"
+            )
+        dup_markers = sorted({m for m in markers if markers.count(m) > 1})
+        if dup_markers:
+            raise RuntimeError(f"图片标记重复出现: {dup_markers}")
+
+    marker_set, name_set = set(markers), set(names)
+    missing_images = [m for m in markers if m not in name_set]
+    if missing_images:
+        raise RuntimeError(
+            f"HTML 中的图片标记没有对应 --image 文件: {missing_images}；"
+            "请用 --image 传入同名文件"
+        )
+    unused_images = [n for n in names if n not in marker_set]
+    if unused_images and not append_unmarked:
+        raise RuntimeError(
+            f"图片没有在 HTML 中找到 <!--ZH_IMAGE:名称--> 标记: {unused_images}；"
+            "请把标记放在独立行，或显式 append_unmarked=True"
+        )
+    return markers
+
+
+def extract_html_images(html_content: str) -> dict[str, Any]:
+    """Images already present in the final HTML (e.g. direct picx URL fallback)."""
+    hashes = v2_hashes(html_content)
+    srcs = re.findall(r"<img\b[^>]*\bsrc=[\"']([^\"']+)[\"']", html_content, flags=re.I)
+    return {
+        "figures": html_content.count("<figure"),
+        "img_tags": len(re.findall(r"<img\b", html_content, flags=re.I)),
+        "hashes": sorted(hashes),
+        "srcs": srcs,
+    }
+
+
 def replace_image_markers(
     html_content: str,
     uploaded: Iterable[dict[str, Any]],
@@ -478,20 +740,18 @@ def replace_image_markers(
 ) -> str:
     """Replace `<!--ZH_IMAGE:file.png-->` markers (own line) with <figure> blocks.
 
-    Contract:
-      - marker filenames must match the uploaded file basenames exactly;
-      - a marker left unresolved -> error (never leave raw comments in the draft);
-      - an uploaded image with no marker -> error unless append_unmarked=True
-        (appending figures to the tail is a known layout defect).
+    Validation happens before any replacement; unresolved markers or unplaced
+    images raise instead of silently dumping figures at the tail.
     """
     uploaded = list(uploaded)
+    markers = validate_image_markers(
+        html_content, [it["file"] for it in uploaded], append_unmarked=append_unmarked
+    )
     result = html_content
-    used_names: list[str] = []
     for item in uploaded:
         marker = f"<!--ZH_IMAGE:{item['file']}-->"
-        if marker in result:
+        if item["file"] in markers:
             result = result.replace(marker, figure_html(item))
-            used_names.append(item["file"])
 
     leftover = ZH_IMAGE_MARKER_RE.findall(result)
     if leftover:
@@ -499,16 +759,12 @@ def replace_image_markers(
             f"HTML 中仍有未匹配的图片标记: {leftover}；请用 --image 传入同名文件"
         )
 
-    unused = [it["file"] for it in uploaded if it["file"] not in used_names]
-    if unused:
-        if not append_unmarked:
-            raise RuntimeError(
-                f"图片没有在 HTML 中找到 <!--ZH_IMAGE:名称--> 标记: {unused}；"
-                "请把标记放在独立行，或显式 append_unmarked=True"
+    if append_unmarked:
+        unused = [it["file"] for it in uploaded if it["file"] not in markers]
+        if unused:
+            result += "\n" + "\n".join(
+                figure_html(it) for it in uploaded if it["file"] in unused
             )
-        result += "\n" + "\n".join(
-            figure_html(it) for it in uploaded if it["file"] in unused
-        )
     return result
 
 
@@ -553,30 +809,60 @@ def preflight_answer_draft(headers: dict[str, str], qid: str) -> str:
 def _verify_answer_readback(
     returned: str,
     html_content: str,
-    expected_md5s: list[str],
+    expected_md5s: Iterable[str] = (),
     *,
+    expected_figures: int | None = None,
     forbid_keywords: Iterable[str] = (),
 ) -> dict[str, Any]:
-    anchor = text_anchor(html_content)
     returned_plain = re.sub(r"\s+", "", plain_text(returned))
-    anchor_ok = bool(anchor) and anchor in returned_plain
+    anchors = text_anchors(html_content)
+    missing_anchors = [a for a in anchors if a not in returned_plain]
+    anchors_ok = bool(anchors) and not missing_anchors
+
+    html_imgs = extract_html_images(html_content)
+    expected_hashes = set(expected_md5s) | set(html_imgs["hashes"])
     returned_hashes = v2_hashes(returned)
-    matched = [h for h in expected_md5s if h in returned_hashes]
+    matched = sorted(h for h in expected_hashes if h in returned_hashes)
+    expected_fig = expected_figures if expected_figures is not None else html_imgs["figures"]
+    figures_returned = returned.count("<figure")
+    expected_text = text_length(html_content)
+    returned_text = len(returned_plain)
+    length_ok = returned_text >= max(1, int(expected_text * 0.9) - 10) if expected_text else True
     stats = {
         **html_stats(returned),
-        "anchor_ok": anchor_ok,
-        "images_expected": len(expected_md5s),
+        "anchors_ok": anchors_ok,
+        "missing_anchors": missing_anchors,
+        "figures_expected": expected_fig,
+        "figures_returned": figures_returned,
+        "images_expected": len(expected_hashes),
         "images_returned": len(matched),
+        "missing_hashes": sorted(expected_hashes - returned_hashes),
         "images_returned_total_tags": len(re.findall(r"<img\b", returned, flags=re.I)),
+        "text_length_expected": expected_text,
+        "text_length_returned": returned_text,
+        "length_ok": length_ok,
     }
     for kw in forbid_keywords:
         if kw and kw in plain_text(returned):
             stats.setdefault("forbidden_hits", []).append(kw)
-    if not anchor_ok:
-        raise DraftVerifyError("回答草稿回读验收失败：正文锚点未找到", stats)
-    if expected_md5s and len(matched) != len(expected_md5s):
+    if not anchors_ok:
         raise DraftVerifyError(
-            f"回答草稿回读验收失败：图片 {len(matched)}/{len(expected_md5s)} 张按 v2-hash 匹配",
+            f"回答草稿回读验收失败：正文首/中/尾锚点缺失 {len(missing_anchors)} 个", stats
+        )
+    if figures_returned != expected_fig:
+        raise DraftVerifyError(
+            f"回答草稿回读验收失败：figure 数 {figures_returned} != 期望 {expected_fig}"
+            "（缺图或重试叠图）",
+            stats,
+        )
+    if expected_hashes and len(matched) != len(expected_hashes):
+        raise DraftVerifyError(
+            f"回答草稿回读验收失败：图片 {len(matched)}/{len(expected_hashes)} 张按 v2-hash 匹配",
+            stats,
+        )
+    if not length_ok:
+        raise DraftVerifyError(
+            f"回答草稿回读验收失败：正文长度 {returned_text} 明显短于提交 {expected_text}",
             stats,
         )
     if stats.get("forbidden_hits"):
@@ -596,19 +882,29 @@ def push_answer_draft(
     min_interval: float = 60.0,
     state_file: str | os.PathLike[str] | None = None,
     expected_md5s: Iterable[str] = (),
+    expected_figures: int | None = None,
     forbid_keywords: Iterable[str] = (),
     readback_attempts: int = 3,
 ) -> dict[str, Any]:
     """Write an HTML answer draft and verify it by read-back. Draft-only.
 
-    method: POST or PUT (configure once per account; never auto-fallthrough after
-    an error — a timeout may mean Zhihu already accepted the write).
+    Verification checks the FINAL html: figure count, v2 hashes of every <img>
+    already in the HTML (direct URL fallback included), head/mid/tail anchors
+    and body length. method: POST or PUT (configure once; never auto-fallthrough
+    after an error — a timeout may mean Zhihu already accepted the write).
     """
     method = method.upper()
     if method not in {"POST", "PUT"}:
         raise ValueError("method must be POST or PUT")
     url = ANSWER_DRAFT_URL.format(qid=qid)
     assert_draft_only(url)
+
+    html_imgs = extract_html_images(html_content)
+    if html_imgs["img_tags"] > html_imgs["figures"]:
+        raise RuntimeError(
+            "正文中的 <img> 必须全部包在 <figure class=\"image\"> 内，否则无法做图数验收"
+        )
+    precheck_write("answer", state_file=state_file)
 
     existing = preflight_answer_draft(headers, qid)
     if existing.strip() and not allow_overwrite:
@@ -617,7 +913,7 @@ def push_answer_draft(
             "pass allow_overwrite=True to replace it intentionally"
         )
 
-    wait_for_write_slot(min_interval, state_file=state_file, kind="answer")
+    reserve_write_slot(min_interval, state_file=state_file, kind="answer")
     r = requests.request(method, url, headers=headers, json={"content": html_content}, timeout=60)
     if r.status_code >= 400:
         raise RuntimeError(f"回答草稿写入失败: {method} HTTP {r.status_code} {r.text[:200]}")
@@ -627,10 +923,19 @@ def push_answer_draft(
     last_err: Exception | None = None
     for attempt in range(max(1, readback_attempts)):
         g = requests.get(url, headers=headers, timeout=60)
+        if g.status_code != 200:
+            last_err = DraftVerifyError(
+                f"回答草稿回读 HTTP {g.status_code}", {"http_status": g.status_code}
+            )
+            if attempt + 1 < readback_attempts:
+                time.sleep(2)
+            continue
         returned = extract_answer_content(_read_json(g, "回答草稿回读")) if g.content else ""
         try:
             stats = _verify_answer_readback(
-                returned, html_content, expected, forbid_keywords=forbid_keywords
+                returned, html_content, expected,
+                expected_figures=expected_figures,
+                forbid_keywords=forbid_keywords,
             )
             return {
                 "status": "DRAFT_SAVED",
@@ -647,8 +952,14 @@ def push_answer_draft(
             last_err = exc
             if attempt + 1 < readback_attempts:
                 time.sleep(2)
-    assert isinstance(last_err, DraftVerifyError)
-    raise last_err
+    assert last_err is not None
+    if isinstance(last_err, DraftVerifyError):
+        last_err.stats.setdefault("qid", str(qid))
+        last_err.stats.setdefault("draft_written", True)
+        raise last_err
+    raise RuntimeError(
+        f"回答草稿回读失败（稿件已写入，qid={qid}，请人工核验，禁止盲目重写）: {last_err}"
+    ) from last_err
 
 
 def clear_answer_draft(
@@ -658,33 +969,79 @@ def clear_answer_draft(
     method: str = "PUT",
     min_interval: float = 60.0,
     state_file: str | os.PathLike[str] | None = None,
+    keep_text: bool = True,
+    snapshot_path: str | os.PathLike[str] | None = None,
+    readback_attempts: int = 3,
 ) -> dict[str, Any]:
-    """Wipe the answer draft body (repair step after a failed write duplicated figures).
+    """Remove figures from an answer draft while keeping its text (default).
 
-    Verify read-back shows figures == 0, then re-write the clean HTML.
+    Our October practice: write the text-only body first, confirm old figures
+    are gone, then write the clean HTML+figure version. `keep_text=False` wipes
+    the draft to empty (PUT {"content": ""}) and requires the same verification.
+    Read-back HTTP failures NEVER report CLEARED. Saves an optional snapshot.
     """
     method = method.upper()
     url = ANSWER_DRAFT_URL.format(qid=qid)
     assert_draft_only(url)
-    wait_for_write_slot(min_interval, state_file=state_file, kind="answer")
-    r = requests.request(method, url, headers=headers, json={"content": ""}, timeout=60)
+    precheck_write("answer", state_file=state_file)
+    existing = preflight_answer_draft(headers, qid)
+    if snapshot_path:
+        snap = Path(snapshot_path)
+        snap.parent.mkdir(parents=True, exist_ok=True)
+        snap.write_text(json.dumps({
+            "qid": str(qid),
+            "snapshot_at": datetime.now(TZ_SHANGHAI).isoformat(timespec="seconds"),
+            "snapshot_html": existing,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if keep_text:
+        body = re.sub(r"<figure[^>]*>.*?</figure>", "", existing, flags=re.S | re.I)
+        body = re.sub(r"<img\b[^>]*/?>", "", body, flags=re.I)
+        body = re.sub(r"\n{3,}", "\n\n", body).strip()
+        expected_anchor = text_anchor(body)
+    else:
+        body = ""
+        expected_anchor = ""
+
+    reserve_write_slot(min_interval, state_file=state_file, kind="answer")
+    r = requests.request(method, url, headers=headers, json={"content": body}, timeout=60)
     if r.status_code >= 400:
-        raise RuntimeError(f"清空回答草稿失败: {method} HTTP {r.status_code}")
+        raise RuntimeError(f"清稿写入失败: {method} HTTP {r.status_code} {r.text[:200]}")
     mark_write("answer", state_file=state_file)
-    g = requests.get(url, headers=headers, timeout=60)
-    returned = extract_answer_content(_read_json(g, "回答草稿回读")) if g.content else ""
-    figures = returned.count("<figure")
-    if figures:
-        raise RuntimeError(f"清空回答草稿后回读仍有 {figures} 个 figure，未清干净")
-    return {
-        "status": "CLEARED",
-        "kind": "answer",
-        "qid": str(qid),
-        "method": method,
-        "figures": figures,
-        "returned_chars": len(returned),
-        "publish_called": False,
-    }
+
+    last_err: Exception | None = None
+    for attempt in range(max(1, readback_attempts)):
+        g = requests.get(url, headers=headers, timeout=60)
+        if g.status_code != 200:
+            last_err = RuntimeError(f"清稿后回读失败: HTTP {g.status_code}（不得视为已清空）")
+            if attempt + 1 < readback_attempts:
+                time.sleep(2)
+            continue
+        returned = extract_answer_content(_read_json(g, "回答草稿回读")) if g.content else ""
+        figures = returned.count("<figure")
+        returned_plain = re.sub(r"\s+", "", plain_text(returned))
+        if figures:
+            last_err = RuntimeError(f"清稿后回读仍有 {figures} 个 figure，未清干净")
+        elif expected_anchor and expected_anchor not in returned_plain:
+            last_err = RuntimeError("清稿后回读未找到保留下来的正文锚点")
+        elif keep_text and text_length(body) and len(returned_plain) < int(text_length(body) * 0.9) - 10:
+            last_err = RuntimeError("清稿后回读正文变短，疑似正文丢失")
+        else:
+            return {
+                "status": "CLEARED",
+                "kind": "answer",
+                "qid": str(qid),
+                "method": method,
+                "figures": figures,
+                "kept_text": bool(keep_text and text_length(body)),
+                "returned_chars": len(returned),
+                "snapshot_saved": bool(snapshot_path),
+                "publish_called": False,
+            }
+        if attempt + 1 < readback_attempts:
+            time.sleep(2)
+    assert last_err is not None
+    raise last_err
 
 
 # ---------------------------------------------------------------- pin drafts
@@ -742,16 +1099,249 @@ def get_pin_draft(headers: dict[str, str], content_id: str) -> Any:
     return _read_json(r, "想法草稿详情")
 
 
-def delete_pin_draft(headers: dict[str, str], content_id: str) -> dict[str, Any]:
-    """Soft-delete a pin draft (DELETE method is 405; POST with deleted=1 works)."""
+def _is_pin_risk_response(status_code: int, text: str) -> bool:
+    """Detect the pin endpoint's risk-control responses (403 / 429 / code 10002)."""
+    if status_code in (403, 429):
+        return True
+    return bool(re.search(r'"code"\s*:\s*(?:10002|10000|2000)\b', text or ""))
+
+
+def _pin_find_values(obj: Any, keys: set[str], *, depth: int = 0, out: list[Any] | None = None) -> list[Any]:
+    if out is None:
+        out = []
+    if depth > 10:
+        return out
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in keys:
+                out.append(value)
+            _pin_find_values(value, keys, depth=depth + 1, out=out)
+    elif isinstance(obj, list):
+        for value in obj:
+            _pin_find_values(value, keys, depth=depth + 1, out=out)
+    return out
+
+
+def _first_str(values: Iterable[Any]) -> str:
+    for value in values:
+        if isinstance(value, (str, int)) and str(value).strip():
+            return str(value)
+    return ""
+
+
+def pin_detail_fields(detail: Any) -> dict[str, Any]:
+    """Extract structured fields from a pin draft list item / detail payload."""
+    content_id = _first_str(_pin_find_values(detail, {"contentId", "content_id"}))
+    if not content_id:
+        for draft_val in _pin_find_values(detail, {"draft"}):
+            if isinstance(draft_val, dict) and draft_val.get("id"):
+                content_id = str(draft_val["id"])
+                break
+
+    title = ""
+    for value in _pin_find_values(detail, {"title"}):
+        if isinstance(value, str) and value.strip():
+            title = value.strip()
+            break
+        if isinstance(value, dict):
+            inner = value.get("title") or value.get("name")
+            if isinstance(inner, str) and inner.strip():
+                title = inner.strip()
+                break
+
+    body_html = ""
+    for key in ("hybrid", "html", "content", "own_text", "text"):
+        for value in _pin_find_values(detail, {key}):
+            if isinstance(value, str) and value.strip():
+                body_html = value
+                break
+            if isinstance(value, dict):
+                for inner_key in ("html", "content", "text"):
+                    inner = value.get(inner_key)
+                    if isinstance(inner, str) and inner.strip():
+                        body_html = inner
+                        break
+                if body_html:
+                    break
+        if body_html:
+            break
+
+    topics: list[str] = []
+    for value in _pin_find_values(detail, {"topics"}):
+        if not isinstance(value, list):
+            continue
+        for entry in value:
+            name = ""
+            if isinstance(entry, str):
+                name = entry
+            elif isinstance(entry, dict):
+                for k in ("topic_name", "name", "title", "topicName"):
+                    if isinstance(entry.get(k), str) and entry[k].strip():
+                        name = entry[k]
+                        break
+            name = normalize_topic(name)
+            if name and name not in topics:
+                topics.append(name)
+
+    media_urls: list[str] = []
+    for value in _pin_find_values(detail, {"medias", "media"}):
+        entries = value if isinstance(value, list) else ([value] if isinstance(value, dict) else [])
+        for entry in entries:
+            url = ""
+            if isinstance(entry, str):
+                url = entry
+            elif isinstance(entry, dict):
+                image = entry.get("image")
+                if isinstance(image, dict):
+                    url = image.get("url") or image.get("originalUrl") or image.get("original_url") or ""
+                url = url or entry.get("url") or entry.get("originalUrl") or entry.get("original_url") or ""
+            url = str(url).strip()
+            if url and url not in media_urls:
+                media_urls.append(url)
+
+    return {
+        "content_id": content_id,
+        "title": title,
+        "html": body_html,
+        "topics": topics,
+        "media_urls": media_urls,
+    }
+
+
+def _image_expected(item: dict[str, Any] | str) -> dict[str, str]:
+    if isinstance(item, str):
+        urls, md5 = [item], ""
+    else:
+        urls = [str(item.get("url", ""))]
+        md5 = str(item.get("md5", ""))
+    if not md5:
+        hashes = v2_hashes(" ".join(urls))
+        md5 = sorted(hashes)[0] if hashes else ""
+    return {"url": urls[0], "md5": md5}
+
+
+def _verify_pin_readback(
+    detail: Any,
+    *,
+    expected_content_id: str,
+    expected_title: str,
+    expected_body: str,
+    expected_topics: list[str],
+    expected_images: list[dict[str, Any]],
+    forbid_keywords: Iterable[str] = (),
+) -> dict[str, Any]:
+    fields = pin_detail_fields(detail)
+    id_ok = str(fields["content_id"]) == str(expected_content_id)
+    title_ok = normalize_title(fields["title"]) == normalize_title(expected_title)
+    returned_plain = re.sub(r"\s+", "", plain_text(fields["html"]))
+    anchors = text_anchors(expected_body)
+    missing_anchors = [a for a in anchors if a not in returned_plain]
+    anchors_ok = bool(anchors) and not missing_anchors
+    expected_text = text_length(expected_body)
+    length_ok = len(returned_plain) >= max(1, int(expected_text * 0.9) - 10) if expected_text else True
+
+    returned_topics = [normalize_topic(t) for t in fields["topics"]]
+    expected_topic_set = {normalize_topic(t) for t in expected_topics if normalize_topic(t)}
+    returned_topic_set = set(returned_topics)
+    topics_missing = sorted(expected_topic_set - returned_topic_set)
+    topics_extra = sorted(returned_topic_set - expected_topic_set)
+
+    exp_images = [_image_expected(it) for it in expected_images]
+    exp_hashes = sorted({img["md5"] for img in exp_images if img["md5"]})
+    returned_hashes = v2_hashes(" ".join(fields["media_urls"]))
+    matched = [h for h in exp_hashes if h in returned_hashes]
+    if exp_hashes:
+        images_ok = len(matched) == len(exp_hashes) and len(fields["media_urls"]) == len(exp_images)
+    else:
+        returned_url_set = set(fields["media_urls"])
+        images_ok = all(not img["url"] or img["url"] in returned_url_set for img in exp_images) \
+            and len(fields["media_urls"]) == len(exp_images)
+
+    stats = {
+        "content_id_returned": fields["content_id"],
+        "content_id_ok": id_ok,
+        "title_ok": title_ok,
+        "title_returned": fields["title"],
+        "anchors_ok": anchors_ok,
+        "missing_anchors": missing_anchors,
+        "text_length_expected": expected_text,
+        "text_length_returned": len(returned_plain),
+        "length_ok": length_ok,
+        "images_expected": len(exp_images),
+        "images_returned": len(matched) if exp_hashes else len(fields["media_urls"]),
+        "media_urls_returned": len(fields["media_urls"]),
+        "missing_image_hashes": sorted(set(exp_hashes) - returned_hashes),
+        "images_ok": images_ok,
+        "topics_expected": len(expected_topic_set),
+        "topics_returned": len(returned_topic_set),
+        "topics_missing": topics_missing,
+        "topics_extra": topics_extra,
+        "topics_ok": not topics_missing and not topics_extra,
+    }
+    for kw in forbid_keywords:
+        if kw and kw in plain_text(fields["html"]):
+            stats.setdefault("forbidden_hits", []).append(kw)
+
+    if not id_ok:
+        raise DraftVerifyError(
+            f"想法草稿回读验收失败：content_id {fields['content_id']!r} != 期望 {expected_content_id!r}",
+            stats,
+        )
+    if not title_ok:
+        raise DraftVerifyError(
+            f"想法草稿回读验收失败：标题 {fields['title']!r} != 期望 {expected_title!r}", stats
+        )
+    if not anchors_ok:
+        raise DraftVerifyError(
+            f"想法草稿回读验收失败：正文首/中/尾锚点缺失 {len(missing_anchors)} 个", stats
+        )
+    if not length_ok:
+        raise DraftVerifyError("想法草稿回读验收失败：正文长度明显短于提交", stats)
+    if not images_ok:
+        raise DraftVerifyError(
+            f"想法草稿回读验收失败：图片匹配 {stats['images_returned']}/{len(exp_images)}，"
+            f"回读附件 {len(fields['media_urls'])} 个",
+            stats,
+        )
+    if not stats["topics_ok"]:
+        raise DraftVerifyError(
+            f"想法草稿回读验收失败：话题缺失 {topics_missing} / 多余 {topics_extra}", stats
+        )
+    if stats.get("forbidden_hits"):
+        raise DraftVerifyError(
+            f"想法草稿回读验收失败：旧稿关键词残留 {stats['forbidden_hits']}", stats
+        )
+    return stats
+
+
+def delete_pin_draft(
+    headers: dict[str, str],
+    content_id: str,
+    *,
+    min_interval: float = 60.0,
+    max_pins_per_day: int = 2,
+    state_file: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Soft-delete a pin draft (DELETE method is 405; POST with deleted=1 works).
+
+    Counted against the same daily pin budget as writes (it hits the endpoint).
+    """
     assert_draft_only(PIN_DRAFT_URL)
     body = {
         "action": "pin",
         "data": {"draft": {"id": str(content_id)}, "disabled": 1, "deleted": 1},
     }
+    reserve_write_slot(min_interval, state_file=state_file, kind="pin",
+                       max_per_day=max_pins_per_day)
     r = requests.post(PIN_DRAFT_URL, headers=headers, json=body, timeout=30)
     if r.status_code >= 400:
+        if _is_pin_risk_response(r.status_code, r.text):
+            record_write_pause(f"pin 删除 HTTP {r.status_code} {r.text[:120]}", state_file=state_file)
         raise RuntimeError(f"想法草稿删除失败: HTTP {r.status_code} {r.text[:200]}")
+    if _is_pin_risk_response(r.status_code, r.text):
+        record_write_pause(f"pin 删除风控响应 {r.text[:120]}", state_file=state_file)
+        raise RuntimeError(f"想法草稿删除被风控: {r.text[:200]}")
+    mark_write("pin", state_file=state_file)
     payload = r.json() if r.content else {}
     deleted = payload.get("deleted") if isinstance(payload, dict) else None
     return {"status": "DELETED" if deleted else "DELETE_UNCONFIRMED",
@@ -771,39 +1361,114 @@ def _strip_pin_inline_media(html_content: str) -> tuple[str, int]:
     return result, stripped
 
 
+def _pin_find_existing(
+    headers: dict[str, str], title: str, body_html: str
+) -> tuple[str | None, str]:
+    """Exact-title match first, then punctuation-insensitive body signature.
+
+    Substring matching over the whole JSON blob is NOT used: it can bind a
+    short title to longer unrelated drafts, or match text inside a body.
+    Ambiguous matches stop instead of guessing.
+    """
+    items = list_pin_drafts(headers)
+    norm_title = normalize_title(title)
+    title_hits: list[str] = []
+    for item in items:
+        fields = pin_detail_fields(item)
+        if fields["content_id"] and normalize_title(fields["title"]) == norm_title:
+            title_hits.append(fields["content_id"])
+    if len(title_hits) > 1:
+        raise RuntimeError(
+            f"发现 {len(title_hits)} 篇同标题想法草稿 {sorted(title_hits)}，"
+            "无法确定覆盖对象；请显式传 draft_id/content_id"
+        )
+    if title_hits:
+        return title_hits[0], "title"
+
+    signature = body_signature(body_html)
+    if len(signature) >= 20:
+        body_hits: list[str] = []
+        for item in items:
+            fields = pin_detail_fields(item)
+            if fields["content_id"] and body_signature(fields["html"]) == signature:
+                body_hits.append(fields["content_id"])
+        if len(body_hits) > 1:
+            raise RuntimeError(
+                f"发现 {len(body_hits)} 篇正文相同的想法草稿 {sorted(body_hits)}，"
+                "无法确定覆盖对象；请显式传 draft_id/content_id"
+            )
+        if body_hits:
+            return body_hits[0], "body"
+    return None, ""
+
+
 def push_pin_draft(
     headers: dict[str, str],
     title: str,
     html_content: str,
     *,
-    topics: Iterable[str] = (),
-    images: Iterable[dict[str, Any]] = (),
+    topics: Iterable[str] | None = None,
+    images: Iterable[dict[str, Any]] | None = None,
     draft_id: str | None = None,
     allow_overwrite: bool = False,
     min_interval: float = 60.0,
     max_pins_per_day: int = 2,
     state_file: str | os.PathLike[str] | None = None,
+    snapshot_path: str | os.PathLike[str] | None = None,
+    forbid_keywords: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Create/update a pin (想法) draft via api.zhihu.com/content/drafts.
 
-    - title is required and should be unique per draft (dedupe matches title first).
-    - Updates are FULL REPLACEMENT: always send hybrid + title + topic + media +
-      draft.id together; partial sends wipe the body.
-    - Inline images in the body are stripped; pass `images` (upload_image results)
-      to attach them in data.media.medias[].
-    - Publish is NOT possible through this library (and the publish endpoint is
-      risk-controlled: code 10000/2000). Publish manually in the app.
+    - `topics=None` / `images=None` mean "not specified": on an update the
+      existing draft's topics/images are PRESERVED; pass `[]` to clear them.
+    - Updates are full replacement; the existing detail is fetched first and
+      merged, and an optional snapshot is written before overwriting.
+    - Daily pin budget counts every write attempt (create, update, delete);
+      risk responses persist a pause marker so the next run stops.
+    - Publish is NOT possible through this library (publish endpoint is risk
+      controlled: code 10000/2000). Publish manually in the app.
     """
     if not title or not title.strip():
         raise RuntimeError("pin 必须提供非空 title")
     assert_draft_only(PIN_DRAFT_URL)
+    precheck_write("pin", max_pins_per_day, state_file=state_file)
 
     html_body, stripped = _strip_pin_inline_media(html_content)
-    body_anchor = text_anchor(html_body)
-    if not body_anchor:
+    if not text_anchor(html_body):
         raise RuntimeError("pin 正文为空")
-    image_list = list(images)
-    topic_list = [t for t in (topics or []) if t]
+
+    topics_specified = topics is not None
+    images_specified = images is not None
+    topics_eff = [normalize_topic(t) for t in (topics or []) if normalize_topic(t)]
+    images_eff: list[dict[str, Any]] = list(images or [])
+
+    existing_id = str(draft_id) if draft_id else None
+    dedupe_mode = "explicit" if existing_id else ""
+    if not existing_id:
+        existing_id, dedupe_mode = _pin_find_existing(headers, title, html_body)
+    if existing_id and not allow_overwrite:
+        raise RuntimeError(
+            f"发现已有想法草稿 content_id={existing_id}（匹配方式: {dedupe_mode}），"
+            "未获 allow_overwrite，停止覆盖"
+        )
+
+    if existing_id:
+        print(f"[pin] 覆盖模式：content_id={existing_id} ({dedupe_mode})", flush=True)
+        detail_before = get_pin_draft(headers, existing_id)
+        before_fields = pin_detail_fields(detail_before)
+        if snapshot_path:
+            snap = Path(snapshot_path)
+            snap.parent.mkdir(parents=True, exist_ok=True)
+            snap.write_text(json.dumps({
+                "content_id": str(existing_id),
+                "snapshot_at": datetime.now(TZ_SHANGHAI).isoformat(timespec="seconds"),
+                "detail": detail_before,
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+        if not topics_specified:
+            topics_eff = list(before_fields["topics"])
+        if not images_specified:
+            images_eff = [{"url": u, "md5": next(iter(v2_hashes(u)), ""), "width": 0, "height": 0}
+                          for u in before_fields["media_urls"] if u]
 
     data: dict[str, Any] = {
         "publish": {"traceId": ""},
@@ -813,11 +1478,11 @@ def push_pin_draft(
         "draft": {"disabled": 1},
         "title": {"title": title},
     }
-    if topic_list:
+    if topics_eff:
         data["topic"] = {
-            "topics": [{"topic_id": "", "topic_name": f"#{name}#"} for name in topic_list]
+            "topics": [{"topic_id": "", "topic_name": f"#{name}#"} for name in topics_eff]
         }
-    if image_list:
+    if images_eff:
         data["media"] = {
             "medias": [
                 {
@@ -828,66 +1493,50 @@ def push_pin_draft(
                         "height": item.get("height", 0),
                     }
                 }
-                for item in image_list
+                for item in images_eff
             ]
         }
-
-    existing_id = str(draft_id) if draft_id else None
-    if existing_id:
-        print(f"[pin] 覆盖模式：指定 content_id={existing_id}", flush=True)
-    if not existing_id:
-        for item in list_pin_drafts(headers):
-            blob = json.dumps(item, ensure_ascii=False)
-            if title in blob:
-                existing_id = _recursive_find(item, {"content_id", "contentId", "id"})
-                if existing_id:
-                    break
-    if existing_id and not allow_overwrite:
-        raise RuntimeError(
-            f"发现同标题想法草稿 content_id={existing_id}，未获 allow_overwrite，停止覆盖"
-        )
     if existing_id:
         data["draft"]["id"] = str(existing_id)
 
-    wait_for_write_slot(
-        min_interval, state_file=state_file, kind="pin",
-        max_per_day=None if draft_id else max_pins_per_day,
-    )
+    reserve_write_slot(min_interval, state_file=state_file, kind="pin",
+                       max_per_day=max_pins_per_day)
     r = requests.post(PIN_DRAFT_URL, headers=headers,
                       json={"action": "pin", "data": data}, timeout=60)
     if r.status_code >= 400:
+        if _is_pin_risk_response(r.status_code, r.text):
+            record_write_pause(
+                f"pin 写入 HTTP {r.status_code} {r.text[:120]}", state_file=state_file
+            )
         raise RuntimeError(f"想法草稿写入失败: HTTP {r.status_code} {r.text[:300]}")
+    if _is_pin_risk_response(r.status_code, r.text):
+        record_write_pause(f"pin 写入风控响应 {r.text[:120]}", state_file=state_file)
+        raise RuntimeError(f"想法草稿写入被风控: {r.text[:300]}")
     payload = _read_json(r, "想法草稿写入")
     mark_write("pin", state_file=state_file)
     content_id = _recursive_find(payload, {"contentId", "content_id"}) or existing_id
     if not content_id:
         raise RuntimeError("想法草稿写入响应未返回 contentId")
 
-    detail = get_pin_draft(headers, str(content_id))
-    detail_blob = json.dumps(detail, ensure_ascii=False)
-    returned_raw = _pin_item_text(detail)
-    returned_plain = re.sub(r"\s+", "", plain_text(returned_raw or detail_blob))
-    stats = {
-        "anchor_ok": body_anchor[:50] in returned_plain,
-        "images_returned": sum(
-            1 for item in image_list if item.get("url") and item["url"] in detail_blob
-        ),
-        "images_expected": len(image_list),
-        "topics_returned": sum(1 for t in topic_list if f"#{t}#" in detail_blob or t in detail_blob),
-        "topics_expected": len(topic_list),
-    }
-    if not stats["anchor_ok"]:
-        raise DraftVerifyError("想法草稿回读验收失败：正文锚点未找到", stats)
-    if image_list and stats["images_returned"] != len(image_list):
-        raise DraftVerifyError(
-            f"想法草稿回读验收失败：图片 {stats['images_returned']}/{len(image_list)} 张匹配",
-            stats,
+    try:
+        detail = get_pin_draft(headers, str(content_id))
+        stats = _verify_pin_readback(
+            detail,
+            expected_content_id=str(content_id),
+            expected_title=title,
+            expected_body=html_body,
+            expected_topics=topics_eff,
+            expected_images=images_eff,
+            forbid_keywords=forbid_keywords,
         )
-    if topic_list and stats["topics_returned"] != len(topic_list):
-        raise DraftVerifyError(
-            f"想法草稿回读验收失败：tag {stats['topics_returned']}/{len(topic_list)} 个匹配",
-            stats,
-        )
+    except DraftVerifyError as exc:
+        exc.stats.setdefault("content_id", str(content_id))
+        exc.stats.setdefault("draft_written", True)
+        raise
+    except Exception as exc:
+        raise RuntimeError(
+            f"想法草稿已写入但回读失败（content_id={content_id}，请人工核验）: {exc}"
+        ) from exc
     return {
         "status": "DRAFT_SAVED",
         "kind": "pin",
@@ -897,6 +1546,10 @@ def push_pin_draft(
         "http_status": r.status_code,
         "text_length": text_length(html_body),
         "stripped_inline_figures": stripped,
+        "dedupe_match": dedupe_mode,
+        "snapshot_saved": bool(snapshot_path and existing_id),
+        "topics": topics_eff,
+        "images_count": len(images_eff),
         **stats,
         "publish_called": False,
     }

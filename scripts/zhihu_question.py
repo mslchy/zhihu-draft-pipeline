@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """知乎提问 API（2026-12-27 版）：本地断言 → 身份预检 → dry 422 → 暂存 payload → 实建一次 → 独立 tab 回读。
 
-用法：
-  python3 zhihu_question.py \
-      --title "问题标题（≥15字，以？结尾）" \
-      --detail-file detail.txt \
-      --topic 19551275 \
-      --out-dir ./evidence
+默认只做预检（身份 + dry 422），**不会创建问题**。创建是公开写操作，必须显式加
+`--create` 且提供 `--expect-account`（防止用错账号公开提问）。
+
+用法（预检）：
+  python3 zhihu_question.py --title "标题（≥15字，以？结尾）" --detail-file detail.txt --topic 19551275
+
+创建（需明确授权）：
+  python3 zhihu_question.py --title ... --detail-file ... --topic 19551275 \
+      --expect-account "账号名" --expect-topic 人工智能 --create --out-dir ./evidence
 
 依赖 Camofox REST（默认 http://localhost:9377，userId 用 --user-id 或 CAMOFOX_USER_ID）。
-创建问题是公开写操作：先确认标题/描述已过审，再执行本脚本。
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -46,12 +49,19 @@ def main() -> int:
     ap.add_argument("--base", default=DEFAULT_BASE)
     ap.add_argument("--user-id", default=DEFAULT_USER)
     ap.add_argument("--expect-account", default=os.environ.get("ZHIHU_EXPECT_ACCOUNT") or None,
-                    help="期望的登录账号名；省略时只检查已登录 + 有 _xsrf")
-    ap.add_argument("--dry-only", action="store_true", help="只做身份预检 + dry 422 探测，不创建")
+                    help="期望的登录账号名；--create 时必填")
+    ap.add_argument("--expect-topic", action="append", default=[],
+                    help="回读应出现的话题名（--create 时逐项校验）")
+    ap.add_argument("--create", action="store_true",
+                    help="真正创建问题（公开写操作）；省略则只做预检，不创建")
+    ap.add_argument("--dry-only", action="store_true",
+                    help="兼容旧参数：等同于默认行为（只预检，不创建）")
     args = ap.parse_args()
 
     if not args.user_id:
         sys.exit("缺少 --user-id（或设置 CAMOFOX_USER_ID）")
+    if args.create and not args.expect_account:
+        sys.exit("ABORT: --create 必须同时提供 --expect-account，防止用错账号公开提问")
     if args.detail is None and not args.detail_file:
         sys.exit("需要 --detail 或 --detail-file")
     detail = args.detail if args.detail is not None else Path(args.detail_file).read_text(
@@ -126,6 +136,9 @@ def main() -> int:
         if args.dry_only:
             print("DRY_OK (未创建问题)")
             return 0
+        if not args.create:
+            print("PREFLIGHT_OK (未创建问题；确认过审后加 --create 才创建)")
+            return 0
 
         # 3) 暂存 payload 到 window（长中文不内插进 fetch 字符串）
         staged = ev(t0, "window.__qPayload=" + json.dumps(payload, ensure_ascii=True)
@@ -151,12 +164,21 @@ def main() -> int:
         rb = ev(t1, "JSON.stringify({url:location.href,h1s:Array.from(document.querySelectorAll('h1')).map(e=>e.innerText.trim()),bodyHasTitle:document.body.innerText.includes(%s),hasFeature:document.documentElement.innerHTML.includes(%s),topics:Array.from(document.querySelectorAll('.QuestionHeader-topics a,[class*=TopicTag]')).map(e=>e.innerText.trim()).filter(Boolean).slice(0,6)})"
                 % (json.dumps(title, ensure_ascii=False), json.dumps(feature, ensure_ascii=False)))
         print("readback:", json.dumps(rb, ensure_ascii=False), flush=True)
+        title_ok = any(re.sub(r"\s+", "", h) == re.sub(r"\s+", "", title)
+                       for h in (rb.get("h1s") or []))
+        returned_topics = rb.get("topics") or []
+        topics_missing = [
+            t for t in args.expect_topic
+            if not any(t == rt or t in rt for rt in returned_topics)
+        ]
+        topics_ok = not topics_missing
+        ok = title_ok and bool(rb.get("hasFeature")) and topics_ok
+        print("TITLE_MATCH", title_ok, "FEATURE", rb.get("hasFeature"),
+              "TOPICS_MISSING", topics_missing, "QID", qid)
         (out_dir / "03-evidence" / "readback.json").write_text(
-            json.dumps({"qid": qid, "feature": feature, **rb}, ensure_ascii=False, indent=2),
-            encoding="utf-8")
-        title_ok = title in (rb.get("h1s") or []) or bool(rb.get("bodyHasTitle"))
-        ok = title_ok and bool(rb.get("hasFeature"))
-        print("TITLE_MATCH", title_ok, "FEATURE", rb.get("hasFeature"), "QID", qid)
+            json.dumps({"qid": qid, "feature": feature, "title_ok": title_ok,
+                        "topics_missing": topics_missing, **rb},
+                       ensure_ascii=False, indent=2), encoding="utf-8")
         print("URL", f"https://www.zhihu.com/question/{qid}")
         return 0 if ok else 1
     finally:

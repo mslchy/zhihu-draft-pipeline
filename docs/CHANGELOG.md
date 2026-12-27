@@ -3,6 +3,40 @@
 All notable changes to this pipeline are documented here.
 Format loosely follows Keep a Changelog; dates in Asia/Shanghai.
 
+## [v3.0.1] - 2026-12-27
+
+Safety fixes from an independent review of v3.0. Draft-only boundary unchanged.
+
+### Fixed / Added
+
+- **Pin overwrite safety**: read existing detail before updating; snapshot before overwrite
+  (`push_pin_draft(snapshot_path=...)`, CLI defaults to `<report>.snapshot.json`);
+  exact-title dedupe (no whole-JSON substring matching), punctuation-insensitive body
+  signature fallback, stop on ambiguous matches; `topics=None`/`images=None` preserve the
+  existing draft's topics/images on update (`[]` explicitly clears them).
+- **Verification no longer head-only**: answer and pin read-back check body length,
+  head/mid/tail anchors, figure count, image v2-hashes, topics set, title and content_id.
+  Direct-URL images already inside the HTML are hashed and verified too. 4 images with
+  8 lazy `<img>` tags pass.
+- **Write-then-unverified keeps the id**: read-back failure/timeout raises
+  `DraftVerifyError` with `qid`/`content_id` and `draft_written=true` in stats.
+- **Clear draft**: `clear_answer_draft(keep_text=True)` removes figures and keeps text
+  (`keep_text=False` wipes); optional snapshot; read-back HTTP 403/timeout never returns
+  `CLEARED`.
+- **Guards unified**: `fcntl` lock around state read-modify-write; atomic
+  `reserve_write_slot` counts every write attempt (create/update/delete/failed) and
+  blocks the second concurrent process taking the last daily slot; corrupt state file
+  stops writes; pause marker persisted on pin 403/429/code 10002 and checked before any
+  network call; exhausted budget stops even explicit-ID updates.
+- **Public write isolated**: `zhihu_question.py` is preflight-only by default; creating a
+  question requires both `--create` and `--expect-account`; read-back checks exact title
+  and topics.
+- **CLI**: image upload isolates per-file failures and aborts before writing with the full
+  failure list; marker preflight runs in dry-run too; new `clear-answer` subcommand;
+  `--snapshot`, `--clear-topics`, `--clear-images`, `--forbid-keyword`, `--expect-figures`.
+- **Tests**: 20 → 48 offline tests, including regressions for tail truncation, extra
+  figures, topic only in body, clear 403, concurrent budget, substring mis-overwrite.
+
 ## [v3.0] - 2026-12-27
 
 Big update reflecting production experience from 2026-09 through 2026-12.

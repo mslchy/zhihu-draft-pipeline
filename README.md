@@ -14,6 +14,15 @@
 - **新增** `scripts/zhihu_draft_cli.py`（answer/pin 命令行，默认 dry-run）、`scripts/zhihu_question.py`（提问创建）、`tests/` 离线单测
 - 详细协议见 `references/pin-drafts.md` 与 `references/field-notes.md`
 
+### v3.0.1 修复（2026-12-27，独立评审后）
+
+- **防丢稿**：pin 覆盖前强制读取旧稿并可选落快照（CLI 默认写 `<report>.snapshot.json`）；同标题查重改为精确匹配（不再对整段 JSON 做子串匹配），正文按去标点签名匹配，命中多篇直接报歧义停止；更新时未指定 `--topic` / `--image` **默认保留原话题与原配图**，要清空必须显式 `--clear-topics` / `--clear-images`
+- **防假成功**：回答与 pin 回读验收统一检查「正文长度 + 首/中/尾三段锚点 + figure 数 + 图片 v2-hash + 话题集合 + 标题 + content_id」；4 张图对应 8 个懒加载 `<img>` 正常通过；改稿若只写成功但回读超时/失败，异常里保留稿件 ID（`qid` / `content_id`）并标记 `draft_written=true`，禁止盲目重写
+- **清稿**：`clear_answer_draft` 默认保留正文只删图（`--wipe` 才清空），清前可存快照；回读 HTTP 403/超时**不会**报告 `CLEARED`
+- **护栏统一**：限频状态加文件锁（并发抢最后额度只放行一个）、损坏状态文件直接停写、每日预算按「写入尝试」计（含更新/删除/失败）、403/429/code 10002 自动写入暂停标记阻止后续运行；预算耗尽时指定 ID 改稿同样在联网前停止
+- **公开写隔离**：`zhihu_question.py` 默认只预检不创建；创建问题必须同时给 `--create` 和 `--expect-account`，回读校验标题精确匹配与话题字段
+- 离线单测由 20 增至 48 个，覆盖事故回归（截断漏检、话题只出现在正文、清稿 403、并发预算、子串误覆盖等）
+
 ## 免责与使用边界
 
 - 仅操作 **draft 端点**，不调用任何 publish 接口，发布动作永远留给人工授权。
@@ -192,22 +201,27 @@ python3 scripts/zhihu_draft_cli.py answer --qid 123 --html-file answer.html \
 # 想法草稿
 python3 scripts/zhihu_draft_cli.py pin --title "标题" --html-file pin.html \
     --topic 人工智能 --image images/pin.png --write-draft --report pin-report.json
+
+# 清稿（默认只删图、保留正文；加 --wipe 才清空）
+python3 scripts/zhihu_draft_cli.py clear-answer --qid 123 --snapshot old.json --write-draft
 ```
 
 - `--allow-overwrite` 覆盖已有非空草稿；`--overwrite-id` 指定原地覆盖的想法草稿
+- 想法更新时省略 `--topic` / `--image` 会保留旧稿原有话题/配图；要清空用 `--clear-topics` / `--clear-images`
+- `--expect-figures` 写前核对 figure 数；`--forbid-keyword` 换稿后断言旧稿关键词残留为 0
 - `--method POST|PUT` 配置回答草稿写入方法（默认 POST，env `ZHIHU_ANSWER_DRAFT_METHOD`）
-- `--forbid-keyword` 换稿后断言旧稿关键词残留为 0
 - 成功/失败都会落 `--report`（失败写 `status: FAILED/VERIFY_FAILED`，不会残留上一轮旧报告）
 
 ## 工程护栏
 
-1. **限频**：写操作间隔 ≥60s（跨进程状态文件），pin 每日 ≤2 条；回答端点额度独立
-2. **防覆盖**：写前 GET 现有草稿，非空需显式授权（回答 `allow_overwrite`；想法按标题查重）
+1. **限频与预算**：写操作间隔 ≥60s（文件锁 + 跨进程状态文件，写前原子预占名额）；pin 每日 ≤2 次写入尝试（含更新/删除/失败）；回答额度独立
+2. **防覆盖**：回答写前 GET 判空，非空需 `allow_overwrite`；想法按「精确标题 → 去标点正文签名」查重，命中需授权、多篇命中报歧义停止；覆盖前读旧稿并可落快照
 3. **重试**：只在网络层重试；HTTP 已返回的错误不盲目重试（可能已写入）。轮询超时自动补发 timeout 确认
-4. **降级**：批量传图逐张失败隔离；图片复用 URL 先探活
-5. **验证闭环**：每次写入后 GET 回读，校验锚点 + v2-hash 图数 + tags；失败抛 `DraftVerifyError` 带 stats
+4. **降级**：批量传图逐张失败隔离，全部尝试完后带失败清单中止写入；图片复用 URL 先探活
+5. **验证闭环**：每次写入后 GET 回读，校验正文长度 + 首/中/尾锚点 + figure 数 + 图片 v2-hash（+ pin 话题/标题/content_id）；失败抛 `DraftVerifyError` 带 stats 与稿件 ID，禁止盲目重写
 6. **登录态监控**：z_c0 约 30 天过期；CookieCloud 等方案可自动同步浏览器 cookie
-7. **风控止损**：同一端点连续失败 3 种 payload 变体即停，不要继续加计数
+7. **风控止损**：pin 403/429/code 10002 写入暂停标记（6h）阻断后续运行；人工确认后 `clear_write_pause()`
+8. **公开写隔离**：`zhihu_question.py` 默认只预检；创建须 `--create --expect-account`
 
 ## 测试
 
@@ -215,7 +229,9 @@ python3 scripts/zhihu_draft_cli.py pin --title "标题" --html-file pin.html \
 python3 -m unittest discover -s tests -v
 ```
 
-离线单测覆盖：图片四步流/复用/超时、回答草稿防覆盖/回读 hash 校验/清空、想法 payload 形状/全量更新/每日预算/删除、cookie 选最新 profile、图片标记契约。
+离线单测（48 条）覆盖：图片四步流/复用/超时、回答草稿防覆盖/首中尾锚点+图数+hash 校验/清稿保留正文/清稿回读 403、想法 payload/全量更新保留字段与显式清空/精确标题与正文签名查重/预算与并发锁/风控暂停/删除、cookie 选最新 profile、图片标记契约（嵌入属性、非独立行、无图、重复）、上传失败隔离、提问脚本的创建门禁。
+
+未覆盖（需线上实测后再收紧）：pin 详情响应的实际字段路径、回答回读 `data.content` 结构、`zhihu_question.py` 的 Camofox 页内 fetch 流程。
 
 ## License
 

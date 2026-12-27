@@ -39,9 +39,12 @@
 5. 实建**只调一次**；响应落 `03-evidence/creation-response.json`；拿不到 id 时先人工核查
    （搜索标题/我的提问）再决定是否重试，禁止盲目再 POST
 6. 回读：**开独立新 tab** 打开 `https://www.zhihu.com/question/{qid}`，等 12-14 秒；
-   新版问题页没有 `h1.QuestionHeader-title`，用 `document.querySelectorAll('h1')` +
-   `document.body.innerText` 找标题，`document.documentElement.innerHTML` 找描述特征词，
-   `[class*=TopicTag]` 找话题
+   新版问题页没有 `h1.QuestionHeader-title`，用 `document.querySelectorAll('h1')` 精确比对
+   标题（不回退到「正文里出现标题」），`document.documentElement.innerHTML` 找描述特征词，
+   `[class*=TopicTag]` 找话题并与 `--expect-topic` 逐项核对
+
+脚本默认只做预检（第 1-3 步），**不会创建问题**；真正创建必须同时给 `--create` 和
+`--expect-account "账号名"`，否则在联网前退出。提问是公开写操作，必须人工授权后再执行。
 
 ## Camofox REST 注意
 

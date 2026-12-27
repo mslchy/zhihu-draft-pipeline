@@ -14,9 +14,9 @@
 | [`README.md`](./README.md) | 完整原理与踩坑手册（中文） |
 | [`README.en.md`](./README.en.md) | English overview |
 | [`scripts/zhihu_pipeline.py`](./scripts/zhihu_pipeline.py) | 共享库：认证 / 四步流上传 / 标记替换 / 回答草稿 / 想法草稿 / 提问辅助 / 护栏 |
-| [`scripts/zhihu_draft_cli.py`](./scripts/zhihu_draft_cli.py) | 命令行：`answer` / `pin`，默认 dry-run，`--write-draft` 才落草稿 |
-| [`scripts/zhihu_question.py`](./scripts/zhihu_question.py) | 创建知乎提问（Camofox REST 页内 fetch + 独立 tab 回读） |
-| [`tests/test_zhihu_pipeline.py`](./tests/test_zhihu_pipeline.py) | 离线单测（mock HTTP）：上传 / 回答 / 想法 / 限频 / cookie |
+| [`scripts/zhihu_draft_cli.py`](./scripts/zhihu_draft_cli.py) | 命令行：`answer` / `pin` / `clear-answer`，默认 dry-run，`--write-draft` 才落草稿 |
+| [`scripts/zhihu_question.py`](./scripts/zhihu_question.py) | 创建知乎提问（默认只预检；`--create --expect-account` 才创建，Camofox 页内 fetch + 独立 tab 回读） |
+| [`tests/test_zhihu_pipeline.py`](./tests/test_zhihu_pipeline.py) | 离线单测 48 条（mock HTTP）：上传 / 回答 / 想法 / 查重与快照 / 限频并发 / 风控暂停 / 标记契约 |
 | [`examples/draft_workflow.md`](./examples/draft_workflow.md) | 一次完整发稿的操作序列 + 真实耗时 + 故障手册 |
 | [`references/field-notes.md`](./references/field-notes.md) | 深度参考：端点矩阵、行为怪癖、社区限频建议、刻意不做清单 |
 | [`references/pin-drafts.md`](./references/pin-drafts.md) | 想法草稿协议、payload 样例、全量更新规则、预算与风控 |
@@ -41,6 +41,16 @@
 - **上传细节**：按魔数定 Content-Type、GIF 加 `.gif`、复用 hash URL 探活、超时补发 `upload_result:"timeout"`
 - **护栏**：限频状态文件、pin 每日预算 2 条、`publish` URL 硬阻断
 - **新增脚本**：`zhihu_draft_cli.py`（dry-run 默认）、`zhihu_question.py`（提问创建）、`tests/` 离线单测
+
+详见 [`docs/CHANGELOG.md`](./docs/CHANGELOG.md)。
+
+## v3.0.1 修复（2026-12-27，独立评审后）
+
+- **防丢稿**：想法覆盖前读旧稿 + 快照；精确标题/正文签名查重，歧义即停；更新未指定话题/配图默认保留，清空需显式 flag
+- **防假成功**：回读校验正文长度 + 首中尾锚点 + figure 数 + 图片 hash + 话题 + 标题 + content_id；写后回读失败保留稿件 ID
+- **清稿安全**：默认删图留正文，回读 403/超时不得报 CLEARED
+- **护栏统一**：文件锁原子占名额（并发抢最后额度只放行一个）、损坏状态停写、pin 403/429/10002 写暂停标记、预算耗尽指定 ID 改稿也停
+- **公开写隔离**：提问默认只预检，必须 `--create --expect-account`
 
 详见 [`docs/CHANGELOG.md`](./docs/CHANGELOG.md)。
 
