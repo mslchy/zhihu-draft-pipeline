@@ -1,6 +1,6 @@
 # Zhihu（知乎）Draft Pipeline — 图片上传 + 草稿自动化完整方案
 
-> 2026-07 ~ 2026-08 生产环境实战验证。Cookie 认证，**无需** `x-zse-96` 签名。
+> 2026-07 ~ 2026-12 生产环境实战验证。Cookie 认证，**无需** `x-zse-96` 签名。
 > 仅操作 draft 端点——发布动作永远留给人工。
 
 **Agent 用户**：本仓库遵循 [Agent Skills](https://agentskills.io) 开放标准，入口见 [`SKILL.md`](./SKILL.md)，可直接对 Agent 说「安装这个 skill：https://github.com/mslclaw/zhihu-draft-pipeline」。
@@ -13,10 +13,14 @@
 | [`SKILL.md`](./SKILL.md) | Agent Skills 标准入口：触发条件 + 快速开始 + 核心知识速查 |
 | [`README.md`](./README.md) | 完整原理与踩坑手册（中文） |
 | [`README.en.md`](./README.en.md) | English overview |
-| [`scripts/zhihu_pipeline.py`](./scripts/zhihu_pipeline.py) | 可 import 的共享库：认证 / 四步流上传 / original_hash 复用 / 防覆盖 / 限频 / 回读验证 |
-| [`examples/test_zhihu_pipeline.py`](./examples/test_zhihu_pipeline.py) | 三改进的验收测试（实测 ALL_TESTS_PASSED） |
+| [`scripts/zhihu_pipeline.py`](./scripts/zhihu_pipeline.py) | 共享库：认证 / 四步流上传 / 标记替换 / 回答草稿 / 想法草稿 / 提问辅助 / 护栏 |
+| [`scripts/zhihu_draft_cli.py`](./scripts/zhihu_draft_cli.py) | 命令行：`answer` / `pin`，默认 dry-run，`--write-draft` 才落草稿 |
+| [`scripts/zhihu_question.py`](./scripts/zhihu_question.py) | 创建知乎提问（Camofox REST 页内 fetch + 独立 tab 回读） |
+| [`tests/test_zhihu_pipeline.py`](./tests/test_zhihu_pipeline.py) | 离线单测（mock HTTP）：上传 / 回答 / 想法 / 限频 / cookie |
 | [`examples/draft_workflow.md`](./examples/draft_workflow.md) | 一次完整发稿的操作序列 + 真实耗时 + 故障手册 |
 | [`references/field-notes.md`](./references/field-notes.md) | 深度参考：端点矩阵、行为怪癖、社区限频建议、刻意不做清单 |
+| [`references/pin-drafts.md`](./references/pin-drafts.md) | 想法草稿协议、payload 样例、全量更新规则、预算与风控 |
+| [`references/question-create.md`](./references/question-create.md) | 提问 API 协议、字段约束、Camofox 注意事项 |
 | [`docs/CHANGELOG.md`](./docs/CHANGELOG.md) | 版本记录 |
 
 ## 安装方式
@@ -29,13 +33,14 @@
 
 **手动使用**：clone 后把 `scripts/zhihu_pipeline.py` 放进你的项目直接 import；或把整个目录放进工具的 skills 路径（如 `~/.claude/skills/`、`~/.openclaw/skills/`）。
 
-## v2.0 更新（2026-08-25）
+## v3.0 更新（2026-12-27）
 
-从一次性脚本重构为共享库，融入 GitHub 生态调研的三项改进：
-
-- **A · original_hash 复用**：同图重传 0.5s 返回（原盲等 ~14s），失败自动回落轮询
-- **B · 防覆盖护栏**：POST 前回读草稿判空，非空拒绝静默覆盖
-- **C · 限频器**：写操作间强制最小间隔
+- **想法（pin）草稿可写**：`POST api.zhihu.com/content/drafts`（`action=pin`）新建/更新/删除/回读
+- **回答草稿回读升级**：v2-hash 图数比对（不按 URL）、去标签锚点、`clear_answer_draft` 擦除修复、旧稿关键词残留断言
+- **图片标记契约**：`<!--ZH_IMAGE:文件名-->` 独立成行，未匹配/未落位报错
+- **上传细节**：按魔数定 Content-Type、GIF 加 `.gif`、复用 hash URL 探活、超时补发 `upload_result:"timeout"`
+- **护栏**：限频状态文件、pin 每日预算 2 条、`publish` URL 硬阻断
+- **新增脚本**：`zhihu_draft_cli.py`（dry-run 默认）、`zhihu_question.py`（提问创建）、`tests/` 离线单测
 
 详见 [`docs/CHANGELOG.md`](./docs/CHANGELOG.md)。
 

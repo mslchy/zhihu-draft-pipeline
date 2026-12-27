@@ -3,6 +3,54 @@
 All notable changes to this pipeline are documented here.
 Format loosely follows Keep a Changelog; dates in Asia/Shanghai.
 
+## [v3.0] - 2026-12-27
+
+Big update reflecting production experience from 2026-09 through 2026-12.
+Pin (想法) drafts are now writable via API; answer read-back verification is
+hash-based; wrong/incomplete writes are repaired instead of silently accepted.
+
+### Added
+- **Pin draft API support** in `scripts/zhihu_pipeline.py`:
+  `push_pin_draft` (create/update), `get_pin_draft` (single read-back,
+  `?action=pin` required), `list_pin_drafts`, `delete_pin_draft`
+  (soft delete via POST payload; `DELETE` is 405).
+  Documents that updates are full-payload replacement, inline images in the
+  body are stripped (`media.medias[]` only), pin publishing is risk-controlled
+  (10000/2000), and pin endpoint budget is <= 2 drafts/day.
+- `scripts/zhihu_draft_cli.py`: `answer` / `pin` CLI, dry-run by default,
+  requires `--write-draft` to touch the account; writes a report on both
+  success and failure.
+- `scripts/zhihu_question.py`: question creation via Camofox page fetch
+  (local assertions -> identity pre-check -> dry 422 probe -> staged payload ->
+  single create -> fresh-tab read-back).
+- `replace_image_markers`: `<!--ZH_IMAGE:file.png-->` contract.
+- `clear_answer_draft`: wipe an answer draft (`PUT {"content":""}`) and verify
+  `figures == 0`, for repairing duplicated images after a timed-out retry.
+- `tests/test_zhihu_pipeline.py`: 20 offline unit tests (mocked HTTP).
+- `references/pin-drafts.md`, `references/question-create.md`.
+
+### Changed
+- `upload_image` returns a metadata dict (url/md5/width/height/reused) and:
+  sends the true Content-Type (magic bytes first), keeps a `.gif` object key,
+  probes hash-assembled URLs before trusting them, sends `upload_result:
+  "timeout"` when polling expires, and uses a persistent state file for the
+  rate limiter (`wait_for_write_slot` / `mark_write`).
+- `push_answer_draft` verifies images by v2-hash (= local md5) instead of full
+  URLs, compares a tag-stripped whitespace-free anchor, supports
+  `forbid_keywords`, raises `DraftVerifyError` with stats, and defaults to
+  `POST` (method configurable; never auto-fallthrough).
+- `load_cookies` picks the newest profile by mtime and accepts `cookie_file`.
+- README / SKILL.md / field-notes rewritten for 2026-12 behavior.
+- Removed stray committed `scripts/__pycache__/` and added `.gitignore`.
+- Fixed dangling `examples/test_zhihu_pipeline.py` reference (tests now live
+  in `tests/`).
+
+### Verified
+- Offline unit tests pass (20 tests).
+- CLI dry-run verified for both `answer` and `pin`.
+- (Endpoint behavior documented from production runs 2026-09 ~ 2026-12;
+  no live write was executed for this release.)
+
 ## [v2.0] - 2026-08-25
 
 Shared library extracted from one-off scripts, with three improvements
