@@ -120,33 +120,14 @@ print(report["status"], report["publish_called"])   # DRAFT_SAVED False
 ## 🏗️ 工作原理
 
 ```mermaid
-flowchart LR
-    subgraph AUTH["① 登录态"]
-        A1["浏览器 profile<br/>storage-state.json"]
-        A2["load_cookies()<br/>z_c0 + _xsrf + 全部 cookies"]
-        A1 --> A2
-    end
-
-    subgraph API["② Cookie 认证请求 · 无需 x-zse-96"]
-        B1["图片四步上传<br/>POST /images → OSS PUT → uploading_status → 轮询"]
-        B2["回答草稿<br/>POST/PUT /api/v4/questions/{qid}/draft"]
-        B3["想法草稿<br/>POST api.zhihu.com/content/drafts"]
-        B4["文章草稿<br/>POST /api/articles/drafts"]
-        B5["提问（需显式授权）<br/>Camofox 页内 fetch"]
-    end
-
-    subgraph VERIFY["③ 写后回读验收"]
-        C1["正文长度 · 首/中/尾锚点 · figure 数<br/>图片 v2-hash · 话题 · 标题 · content_id"]
-        C2["DraftVerifyError<br/>保留稿件 ID · draft_written=true"]
-        C3["✅ 草稿待人工发布<br/>publish_called=false"]
-    end
-
-    A2 --> B1 & B2 & B3 & B4 & B5
-    B1 & B2 & B3 & B4 --> C1
-    B5 --> C1
-    C1 -->|通过| C3
-    C1 -->|失败| C2
-    C3 -.->|永不自动化| X["❌ publish"]
+flowchart TD
+    A["浏览器登录态<br/>storage-state.json"] --> B["load_cookies() · make_headers()<br/>z_c0 + _xsrf + 全部 cookies"]
+    B --> C["操作入口<br/>upload_image · push_answer_draft<br/>push_pin_draft · zhihu_question"]
+    C --> D["草稿端点<br/>回答 / 想法 / 文章 · 提问需显式授权"]
+    D --> E["写后回读验收<br/>长度 · 首/中/尾锚点 · figure 数<br/>图片 v2-hash · 话题 · 标题"]
+    E -->|通过| F["✅ 草稿待人工发布<br/>publish_called = false"]
+    E -->|失败| G["DraftVerifyError<br/>保留稿件 ID · 禁止盲目重写"]
+    F -.->|永不自动化| H["❌ publish"]
 ```
 
 ### 认证层
