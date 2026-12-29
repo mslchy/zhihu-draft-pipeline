@@ -3,7 +3,7 @@
 > 2026-07 ~ 2026-12 生产环境实战验证。Cookie 认证，**无需** `x-zse-96` 签名。
 > 仅操作 draft 端点——发布动作永远留给人工。
 
-**Agent 用户**：本仓库遵循 [Agent Skills](https://agentskills.io) 开放标准，入口见 [`SKILL.md`](./SKILL.md)，可直接对 Agent 说「安装这个 skill：https://github.com/mslclaw/zhihu-draft-pipeline」。
+**Agent 用户**：本仓库遵循 [Agent Skills](https://agentskills.io) 开放标准，入口见 [`SKILL.md`](./SKILL.md)，可直接对 Agent 说「安装这个 skill：https://github.com/mslchy/zhihu-draft-pipeline」。
 **人类用户**：从 [README.md](./README.md) 开始，它是完整的踩坑手册。
 
 ## 目录
@@ -28,7 +28,7 @@
 **Agent 安装**（Claude Code / Codex / OpenClaw 等）：
 
 ```
-安装这个 skill：https://github.com/mslclaw/zhihu-draft-pipeline
+安装这个 skill：https://github.com/mslchy/zhihu-draft-pipeline
 ```
 
 **手动使用**：clone 后把 `scripts/zhihu_pipeline.py` 放进你的项目直接 import；或把整个目录放进工具的 skills 路径（如 `~/.claude/skills/`、`~/.openclaw/skills/`）。

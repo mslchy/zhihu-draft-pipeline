@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="340" viewBox="0 0 1280 340" role="img" aria-label="zhihu-draft-pipeline — 知乎图片上传与草稿自动化管线">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0a101d"/>
+      <stop offset="55%" stop-color="#0c1626"/>
+      <stop offset="100%" stop-color="#0a1a24"/>
+    </linearGradient>
+    <radialGradient id="glowA" cx="12%" cy="18%" r="55%">
+      <stop offset="0%" stop-color="#2f8fff" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#2f8fff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowB" cx="88%" cy="88%" r="50%">
+      <stop offset="0%" stop-color="#2bd9c4" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#2bd9c4" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#7fb3ff" stroke-opacity="0.07" stroke-width="1"/>
+    </pattern>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#5cb8ff"/>
+      <stop offset="100%" stop-color="#35e0c8"/>
+    </linearGradient>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <clipPath id="termClip">
+      <rect x="716" y="46" width="512" height="248" rx="16"/>
+    </clipPath>
+  </defs>
+
+  <rect width="1280" height="340" fill="url(#bg)"/>
+  <rect width="1280" height="340" fill="url(#grid)"/>
+  <rect width="1280" height="340" fill="url(#glowA)"/>
+  <rect width="1280" height="340" fill="url(#glowB)"/>
+  <path d="M0 0H1280V6H0Z" fill="url(#accent)" opacity="0.9"/>
+
+  <!-- left: identity -->
+  <g>
+    <rect x="64" y="52" width="286" height="34" rx="17" fill="#0f2236" stroke="#2b5a86" stroke-width="1.2"/>
+    <circle cx="84" cy="69" r="5" fill="#35e0c8"/>
+    <text x="98" y="74" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" letter-spacing="1.6" fill="#8fd8ff">DRAFT-ONLY · COOKIE AUTH</text>
+
+    <text x="62" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Noto Sans SC', monospace" font-size="50" font-weight="700" fill="#f2f7ff" letter-spacing="-1.2">zhihu-<tspan fill="#4fd6ff">draft</tspan>-pipeline</text>
+
+    <text x="66" y="196" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" font-size="22" fill="#b9cbe2">知乎图片上传 + 回答 / 文章 / 想法草稿自动化管线</text>
+
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Noto Sans SC', monospace" font-size="14.5" fill="#93a9c4">
+      <g transform="translate(66,246)">
+        <circle cx="6" cy="-5" r="6" fill="#1d6b55"/>
+        <path d="M3.2 -5.2l2 2 3.8 -4" fill="none" stroke="#52e3b4" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <text x="20" y="0" fill="#cfe0f3">no x-zse-96</text>
+      </g>
+      <g transform="translate(216,246)">
+        <circle cx="6" cy="-5" r="6" fill="#1d6b55"/>
+        <path d="M3.2 -5.2l2 2 3.8 -4" fill="none" stroke="#52e3b4" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <text x="20" y="0" fill="#cfe0f3">48 tests</text>
+      </g>
+      <g transform="translate(332,246)">
+        <circle cx="6" cy="-5" r="6" fill="#1d6b55"/>
+        <path d="M3.2 -5.2l2 2 3.8 -4" fill="none" stroke="#52e3b4" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <text x="20" y="0" fill="#cfe0f3">verified read-back</text>
+      </g>
+      <g transform="translate(518,246)">
+        <circle cx="6" cy="-5" r="6" fill="#5c2a2a"/>
+        <path d="M3.4 -7.4l5 4.8M8.4 -7.4l-5 4.8" fill="none" stroke="#ff8f8f" stroke-width="1.7" stroke-linecap="round"/>
+        <text x="20" y="0" fill="#cfe0f3">never publishes</text>
+      </g>
+    </g>
+
+    <text x="66" y="302" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#5f7793">github.com/mslchy/zhihu-draft-pipeline</text>
+  </g>
+
+  <!-- right: terminal -->
+  <g filter="url(#soft)">
+    <rect x="716" y="46" width="512" height="248" rx="16" fill="#070c15" stroke="#22334b" stroke-width="1.2"/>
+  </g>
+  <g clip-path="url(#termClip)">
+    <rect x="716" y="46" width="512" height="38" fill="#0d1626"/>
+    <line x1="716" y1="84" x2="1228" y2="84" stroke="#1c2b40" stroke-width="1"/>
+    <circle cx="738" cy="65" r="5" fill="#ff6b6b" opacity="0.85"/>
+    <circle cx="756" cy="65" r="5" fill="#ffd166" opacity="0.85"/>
+    <circle cx="774" cy="65" r="5" fill="#4ade80" opacity="0.85"/>
+    <text x="800" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" fill="#6f87a3">bash — draft console</text>
+
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Noto Sans SC', monospace" font-size="13.2">
+      <text x="738" y="112" fill="#35e0c8">$</text>
+      <text x="754" y="112" fill="#d7e4f5">zhihu_draft_cli.py answer --qid 2074…</text>
+      <text x="754" y="132" fill="#96abc6">--html-file answer.html --image 01.png \</text>
+      <text x="754" y="152" fill="#96abc6">--expect-figures 4 --write-draft --report r.json</text>
+
+      <text x="738" y="184" fill="#5cb8ff">[upload]</text>
+      <text x="822" y="184" fill="#b9cbe2">4/4 images → picx.zhimg.com/v2-…</text>
+      <text x="738" y="206" fill="#5cb8ff">[verify]</text>
+      <text x="820" y="206" fill="#b9cbe2">anchors <tspan fill="#52e3b4">✓</tspan>  figures 4/4  hashes 4/4</text>
+      <text x="738" y="228" fill="#5cb8ff">[guard]</text>
+      <text x="820" y="228" fill="#b9cbe2">lock held · budget 1/2 · pause <tspan fill="#52e3b4">no</tspan></text>
+
+      <rect x="732" y="248" width="480" height="34" rx="8" fill="#0c1d24" stroke="#1b4a4a" stroke-width="1"/>
+      <text x="748" y="270" fill="#8ff0dc">{ "status": "DRAFT_SAVED", "publish_called": false }</text>
+    </g>
+  </g>
+</svg>
