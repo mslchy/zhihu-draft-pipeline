@@ -117,7 +117,7 @@ print(report["status"], report["publish_called"])   # DRAFT_SAVED False
 | 提问 | `scripts/zhihu_question.py` | ⚠️ | 公开写操作，默认只预检；创建必须同时 `--create --expect-account` |
 | 发布 | — | ❌ | 永不实现；`assert_draft_only` 硬阻断，发布永远留给人工 |
 
-## 🏗 工作原理
+## 🔍 工作原理
 
 ```mermaid
 flowchart TD
@@ -312,7 +312,7 @@ python3 scripts/zhihu_draft_cli.py clear-answer --qid 123 --snapshot old.json --
 - `--method POST|PUT` 配置回答草稿写入方法（默认 POST，env `ZHIHU_ANSWER_DRAFT_METHOD`）
 - 成功/失败都会落 `--report`（失败写 `status: FAILED / VERIFY_FAILED`，不会残留上一轮旧报告）
 
-## 🛡 工程护栏
+## 🧱 工程护栏
 
 | # | 护栏 | 实现 |
 | :-: | :--- | :--- |
@@ -335,7 +335,7 @@ python3 -m unittest discover -s tests -v
 
 未覆盖（需线上实测后再收紧）：pin 详情响应的实际字段路径、回答回读 `data.content` 结构、`zhihu_question.py` 的 Camofox 页内 fetch 流程。
 
-## 🗂 文档导航
+## 📚 文档导航
 
 | 文档 | 内容 |
 | :--- | :--- |
@@ -355,7 +355,7 @@ python3 -m unittest discover -s tests -v
 
 完整变更见 [`docs/CHANGELOG.md`](./docs/CHANGELOG.md)。
 
-## ⚠ 边界与免责
+## 🚧 边界与免责
 
 - **仅操作 draft 端点**，不调用任何 publish 接口，发布动作永远留给人工授权。
 - 登录凭证来自用户自己的浏览器登录态；本项目不含任何账号密码登录实现。
